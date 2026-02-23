@@ -1,0 +1,295 @@
+`timescale 1ns/1ps
+// ================================================================
+// LOCO-ANS: MED predictor + Golomb-Rice k=1
+// Decoder uses simplest possible bit reader:
+//   - one byte register, bit counter 7..0
+//   - when byte exhausted, request next
+// ================================================================
+
+module loco_encoder(
+    input  wire       clk, rst_n, pix_valid,
+    input  wire [7:0] pix_in,
+    output reg  [7:0] byte_out,
+    output reg        byte_valid
+);
+    reg [7:0] lb0,lb1,lb2,lb3,lb4,lb5,lb6,lb7;
+    reg [7:0] lb8,lb9,lb10,lb11,lb12,lb13,lb14,lb15;
+    reg [7:0] prev_px;
+    reg [3:0] col, row;
+    reg [39:0] acc;
+    reg [5:0]  acc_fill;
+
+    reg [7:0] lbc, lbp;
+    always @(*) begin
+        case(col)
+            4'd0:lbc=lb0;   4'd1:lbc=lb1;   4'd2:lbc=lb2;   4'd3:lbc=lb3;
+            4'd4:lbc=lb4;   4'd5:lbc=lb5;   4'd6:lbc=lb6;   4'd7:lbc=lb7;
+            4'd8:lbc=lb8;   4'd9:lbc=lb9;   4'd10:lbc=lb10; 4'd11:lbc=lb11;
+            4'd12:lbc=lb12; 4'd13:lbc=lb13; 4'd14:lbc=lb14; default:lbc=lb15;
+        endcase
+        case(col)
+            4'd1:lbp=lb0;   4'd2:lbp=lb1;   4'd3:lbp=lb2;   4'd4:lbp=lb3;
+            4'd5:lbp=lb4;   4'd6:lbp=lb5;   4'd7:lbp=lb6;   4'd8:lbp=lb7;
+            4'd9:lbp=lb8;   4'd10:lbp=lb9;  4'd11:lbp=lb10; 4'd12:lbp=lb11;
+            4'd13:lbp=lb12; 4'd14:lbp=lb13; 4'd15:lbp=lb14; default:lbp=8'd0;
+        endcase
+    end
+
+    wire [7:0] pa   = (col==0)?8'd0:prev_px;
+    wire [7:0] pb   = (row==0)?8'd0:lbc;
+    wire [7:0] pc   = (row==0||col==0)?8'd0:lbp;
+    wire [7:0] mn   = (pa<pb)?pa:pb;
+    wire [7:0] mx   = (pa<pb)?pb:pa;
+    wire [9:0] mds  = {2'b0,pa}+{2'b0,pb}-{2'b0,pc};
+    wire [7:0] pred = (pc>=mx)?mn:(pc<=mn)?mx:mds[7:0];
+
+    wire [8:0] diff   = {1'b0,pix_in}-{1'b0,pred};
+    wire       isneg  = diff[8];
+    wire [7:0] mag    = isneg?(~diff[7:0]+8'd1):diff[7:0];
+    wire [7:0] mapped = isneg?(mag*8'd2-8'd1):(mag*8'd2);
+    wire [6:0] quot   = mapped[7:1];
+    wire       rem    = mapped[0];
+    wire [5:0] nbits  = (quot>6'd29)?6'd31:(quot[5:0]+6'd2);
+
+    wire [39:0] nacc  = pix_valid?((acc<<nbits)|{{38{1'b0}},1'b1,rem}):acc;
+    wire [5:0]  nfill = pix_valid?(acc_fill+nbits):acc_fill;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            col<=0;row<=0;prev_px<=0;byte_valid<=0;byte_out<=0;acc<=0;acc_fill<=0;
+            lb0<=0;lb1<=0;lb2<=0;lb3<=0;lb4<=0;lb5<=0;lb6<=0;lb7<=0;
+            lb8<=0;lb9<=0;lb10<=0;lb11<=0;lb12<=0;lb13<=0;lb14<=0;lb15<=0;
+        end else begin
+            byte_valid<=0;
+            if (pix_valid) begin
+                prev_px<=pix_in;
+                case(col)
+                    4'd0:lb0<=pix_in;   4'd1:lb1<=pix_in;   4'd2:lb2<=pix_in;   4'd3:lb3<=pix_in;
+                    4'd4:lb4<=pix_in;   4'd5:lb5<=pix_in;   4'd6:lb6<=pix_in;   4'd7:lb7<=pix_in;
+                    4'd8:lb8<=pix_in;   4'd9:lb9<=pix_in;   4'd10:lb10<=pix_in; 4'd11:lb11<=pix_in;
+                    4'd12:lb12<=pix_in; 4'd13:lb13<=pix_in; 4'd14:lb14<=pix_in; default:lb15<=pix_in;
+                endcase
+                if(col==4'd15)begin col<=0;row<=row+1;end else col<=col+1;
+            end
+            if (nfill>=6'd8) begin
+                byte_out   <= nacc[nfill-1-:8];
+                byte_valid <= 1;
+                acc        <= nacc & ((40'd1<<(nfill-6'd8))-40'd1);
+                acc_fill   <= nfill-6'd8;
+            end else begin
+                acc<=nacc; acc_fill<=nfill;
+            end
+        end
+    end
+endmodule
+
+// ================================================================
+// DECODER
+// Simplest correct design:
+//   cur_byte register holds current byte being read
+//   bit_pos counts 7..0 (MSB first, matches encoder output)
+//   need_byte=1 when ready for next byte
+// ================================================================
+module loco_decoder(
+    input  wire        clk, rst_n, start,
+    input  wire [7:0]  byte_in,
+    input  wire        byte_valid,
+    input  wire [8:0]  px_total,
+    output wire        need_byte,    // decoder wants next byte
+    output reg  [7:0]  pix_out,
+    output reg         pix_valid
+);
+    reg [7:0] lb0,lb1,lb2,lb3,lb4,lb5,lb6,lb7;
+    reg [7:0] lb8,lb9,lb10,lb11,lb12,lb13,lb14,lb15;
+    reg [7:0] prev_px;
+    reg [3:0] col, row;
+    reg        active;
+    reg [8:0]  px_cnt;
+
+    reg [7:0] lbc, lbp;
+    always @(*) begin
+        case(col)
+            4'd0:lbc=lb0;   4'd1:lbc=lb1;   4'd2:lbc=lb2;   4'd3:lbc=lb3;
+            4'd4:lbc=lb4;   4'd5:lbc=lb5;   4'd6:lbc=lb6;   4'd7:lbc=lb7;
+            4'd8:lbc=lb8;   4'd9:lbc=lb9;   4'd10:lbc=lb10; 4'd11:lbc=lb11;
+            4'd12:lbc=lb12; 4'd13:lbc=lb13; 4'd14:lbc=lb14; default:lbc=lb15;
+        endcase
+        case(col)
+            4'd1:lbp=lb0;   4'd2:lbp=lb1;   4'd3:lbp=lb2;   4'd4:lbp=lb3;
+            4'd5:lbp=lb4;   4'd6:lbp=lb5;   4'd7:lbp=lb6;   4'd8:lbp=lb7;
+            4'd9:lbp=lb8;   4'd10:lbp=lb9;  4'd11:lbp=lb10; 4'd12:lbp=lb11;
+            4'd13:lbp=lb12; 4'd14:lbp=lb13; 4'd15:lbp=lb14; default:lbp=8'd0;
+        endcase
+    end
+
+    wire [7:0] pa   = (col==0)?8'd0:prev_px;
+    wire [7:0] pb   = (row==0)?8'd0:lbc;
+    wire [7:0] pc   = (row==0||col==0)?8'd0:lbp;
+    wire [7:0] mn   = (pa<pb)?pa:pb;
+    wire [7:0] mx   = (pa<pb)?pb:pa;
+    wire [9:0] mds  = {2'b0,pa}+{2'b0,pb}-{2'b0,pc};
+    wire [7:0] pred = (pc>=mx)?mn:(pc<=mn)?mx:mds[7:0];
+
+    // Bit reader state
+    reg [7:0]  cur_byte;   // current byte being decoded
+    reg [2:0]  bit_pos;    // which bit we're reading (7=MSB .. 0=LSB)
+    reg        have_byte;  // 1 = cur_byte is valid
+
+    assign need_byte = active && !have_byte && (px_cnt < px_total);
+
+    wire cur_bit = cur_byte[bit_pos];  // current bit, fixed register + fixed field
+
+    // Rice decode state
+    reg [6:0]  q_acc;
+    reg        phase;  // 0=zeros, 1=remainder
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            active<=0; col<=0; row<=0; prev_px<=0; pix_valid<=0; pix_out<=0;
+            px_cnt<=0; cur_byte<=0; bit_pos<=7; have_byte<=0; q_acc<=0; phase<=0;
+            lb0<=0;lb1<=0;lb2<=0;lb3<=0;lb4<=0;lb5<=0;lb6<=0;lb7<=0;
+            lb8<=0;lb9<=0;lb10<=0;lb11<=0;lb12<=0;lb13<=0;lb14<=0;lb15<=0;
+        end else begin
+            pix_valid <= 0;
+
+            if (start) begin
+                active<=1; col<=0; row<=0; prev_px<=0; px_cnt<=0;
+                cur_byte<=0; bit_pos<=7; have_byte<=0; q_acc<=0; phase<=0;
+                lb0<=0;lb1<=0;lb2<=0;lb3<=0;lb4<=0;lb5<=0;lb6<=0;lb7<=0;
+                lb8<=0;lb9<=0;lb10<=0;lb11<=0;lb12<=0;lb13<=0;lb14<=0;lb15<=0;
+            end
+
+            // Load byte when we need one
+            if (active && !have_byte && byte_valid) begin
+                cur_byte  <= byte_in;
+                bit_pos   <= 7;
+                have_byte <= 1;
+            end
+
+            // Decode one bit per cycle when we have a byte and more pixels needed
+            if (active && have_byte && px_cnt < px_total) begin
+                // Advance bit position
+                if (bit_pos == 3'd0) begin
+                    have_byte <= 0;  // exhausted this byte
+                end else begin
+                    bit_pos <= bit_pos - 3'd1;
+                end
+
+                // Rice decode
+                if (phase == 0) begin
+                    if (cur_bit == 1'b0)
+                        q_acc <= q_acc + 7'd1;  // zero = count quotient
+                    else
+                        phase <= 1;             // one = stop bit, read remainder next
+                end else begin
+                    // remainder bit: reconstruct pixel
+                    begin : recon
+                        reg [7:0] mp, mg, rn;
+                        reg [8:0] rc;
+                        mp = {q_acc, cur_bit};
+                        mg = (mp + 8'd1) >> 1;
+                        rc = mp[0] ? ({1'b0,pred}-{1'b0,mg})
+                                   : ({1'b0,pred}+{1'b0,mg});
+                        rn = rc[8] ? 8'd0 : rc[7:0];
+                        pix_out   <= rn;
+                        pix_valid <= 1;
+                        prev_px   <= rn;
+                        case(col)
+                            4'd0:lb0<=rn;  4'd1:lb1<=rn;  4'd2:lb2<=rn;  4'd3:lb3<=rn;
+                            4'd4:lb4<=rn;  4'd5:lb5<=rn;  4'd6:lb6<=rn;  4'd7:lb7<=rn;
+                            4'd8:lb8<=rn;  4'd9:lb9<=rn;  4'd10:lb10<=rn;4'd11:lb11<=rn;
+                            4'd12:lb12<=rn;4'd13:lb13<=rn;4'd14:lb14<=rn;default:lb15<=rn;
+                        endcase
+                        if(col==4'd15)begin col<=0;row<=row+1;end
+                        else col<=col+1;
+                        px_cnt <= px_cnt + 9'd1;
+                    end
+                    q_acc <= 7'd0;
+                    phase <= 0;
+                end
+            end
+        end
+    end
+endmodule
+
+// ================================================================
+// TESTBENCH
+// ================================================================
+module tb_top;
+    reg clk=0, rst_n=0; always #5 clk=~clk;
+
+    reg [7:0] enc_px=0; reg enc_pv=0;
+    wire [7:0] enc_byte; wire enc_bv;
+    loco_encoder ENC(.clk(clk),.rst_n(rst_n),.pix_valid(enc_pv),.pix_in(enc_px),
+                     .byte_out(enc_byte),.byte_valid(enc_bv));
+
+    reg        dec_start=0;
+    reg [7:0]  dec_byte=0;
+    reg        dec_bv=0;
+    wire [7:0] dec_pix;
+    wire       dec_pv;
+    wire       dec_need;
+    loco_decoder DEC(.clk(clk),.rst_n(rst_n),.start(dec_start),
+                     .byte_in(dec_byte),.byte_valid(dec_bv),
+                     .px_total(9'd256),.need_byte(dec_need),
+                     .pix_out(dec_pix),.pix_valid(dec_pv));
+
+    reg [7:0]  ref_img[0:255];
+    reg [7:0]  enc_buf[0:511];
+    reg [7:0]  dec_img[0:255];
+    integer    enc_bytes=0, dec_cnt=0, i, pass, fail;
+    integer    feed_idx;
+
+    always @(posedge clk) if(enc_bv) begin enc_buf[enc_bytes]=enc_byte; enc_bytes=enc_bytes+1; end
+    always @(posedge clk) if(dec_pv) begin dec_img[dec_cnt]=dec_pix; dec_cnt=dec_cnt+1; end
+
+    initial begin
+        $dumpfile("tb_top.vcd"); $dumpvars(0,tb_top);
+        for(i=0;i<256;i=i+1) begin
+            ref_img[i]=((i>>4)*6+(i&4'hF)*3)&8'hFF; dec_img[i]=8'hAA;
+        end
+        rst_n=0; repeat(4)@(posedge clk); rst_n=1; repeat(2)@(posedge clk);
+
+        // ENCODE
+        for(i=0;i<256;i=i+1) begin enc_pv=1; enc_px=ref_img[i]; @(posedge clk); end
+        enc_pv=0; repeat(20)@(posedge clk);
+        $display("Encoded: %0d bytes (%0d bits) = %0d%% compression",
+                 enc_bytes, enc_bytes*8, 100-(100*enc_bytes)/256);
+
+        // DECODE: feed bytes on-demand using need_byte signal
+        dec_start=1; @(posedge clk); dec_start=0;
+        feed_idx=0;
+        // Feed bytes one at a time when decoder requests them
+        repeat(4000) begin
+            @(posedge clk);
+            if (dec_need && feed_idx < enc_bytes) begin
+                dec_bv   <= 1;
+                dec_byte <= enc_buf[feed_idx];
+                feed_idx <= feed_idx+1;
+            end else begin
+                dec_bv <= 0;
+            end
+        end
+
+        $display("============================================");
+        $display("  LOCO-ANS RESULTS");
+        $display("============================================");
+        $display("  Original   : 2048 bits (256 bytes)");
+        $display("  Encoded    : %0d bits (%0d bytes)",enc_bytes*8,enc_bytes);
+        $display("  Decoded    : %0d / 256 pixels",dec_cnt);
+        $display("  Compression: %0d%%",100-(100*enc_bytes)/256);
+        $display("--------------------------------------------");
+        pass=0; fail=0;
+        for(i=0;i<256;i=i+1) begin
+            if(dec_img[i]===ref_img[i]) pass=pass+1;
+            else begin fail=fail+1;
+                if(fail<=5) $display("  MISMATCH[%0d]: got %0d exp %0d",
+                    i,dec_img[i],ref_img[i]);
+            end
+        end
+        if(pass==256) $display("  LOSSLESS ROUNDTRIP OK");
+        else          $display("  ERRORS: %0d wrong",fail);
+        $display("============================================");
+        $finish;
+    end
+endmodule
